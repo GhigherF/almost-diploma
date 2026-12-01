@@ -1,16 +1,14 @@
 package handlers
 
 import (
-	"crypto/sha256"
 	"errors"
-	"log"
 	"net/http"
-	"net/mail"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
@@ -37,13 +35,14 @@ type LoginRequest struct {
 }
 
 type UserResponse struct {
-	ID        int       `json:"id"`
-	Nick      string    `json:"nick"`
-	Email     string    `json:"email"`
-	Role      string    `json:"role"`
-	CreatedAt time.Time `json:"created_at"`
-	AvatarURL *string   `json:"avatar_url,omitempty"`
-	Banned    *bool     `json:"banned,omitempty"`
+	ID        int        `json:"id"`
+	Nick      string     `json:"nick"`
+	Email     string     `json:"email"`
+	Role      string     `json:"role"`
+	CreatedAt time.Time  `json:"created_at,omitempty"`
+	AvatarURL *string    `json:"avatar_url"`
+	Banned    bool       `json:"banned"`
+	BannedAt  *time.Time `json:"banned_at,omitempty"`
 }
 
 type Claims struct {
@@ -52,36 +51,57 @@ type Claims struct {
 	jwt.RegisteredClaims
 }
 
+var emailRegex = regexp.MustCompile(`^[^\s@]+@[^\s@]+\.[^\s@]+$`)
+
 func NewAuthHandler(db *pgxpool.Pool) *AuthHandler {
 	return &AuthHandler{DB: db}
 }
 
 func validateEmail(email string) bool {
-	parsed, err := mail.ParseAddress(email)
-	return err == nil && parsed.Address == email
+	return emailRegex.MatchString(email)
 }
 
-func validateNickname(nick string) bool {
+func validateNickname(nick string) (bool, string) {
 	nick = strings.TrimSpace(nick)
+	length := utf8.RuneCountInString(nick)
+	if length < 2 || length > 50 {
+		return false, "Никнейм должен быть от 2 до 50 символов"
+	}
+	return true, ""
+}
 
-	if utf8.RuneCountInString(nick) < 3 ||
-		utf8.RuneCountInString(nick) > 30 {
-		return false
+func validatePassword(password string) (bool, string) {
+	if utf8.RuneCountInString(password) < 8 {
+		return false, "Пароль должен содержать минимум 8 символов"
 	}
 
-	matched, _ := regexp.MatchString(`^[a-zA-Zа-яА-ЯёЁ0-9_]+$`, nick)
-	return matched
-}
+	var hasLower, hasUpper, hasDigit bool
+	for _, r := range password {
+		switch {
+		case unicode.IsLower(r):
+			hasLower = true
+		case unicode.IsUpper(r):
+			hasUpper = true
+		case unicode.IsDigit(r):
+			hasDigit = true
+		}
+	}
 
-func validatePassword(password string) bool {
-	return utf8.RuneCountInString(password) >= 8
+	if !hasLower {
+		return false, "Пароль должен содержать хотя бы одну строчную букву"
+	}
+	if !hasUpper {
+		return false, "Пароль должен содержать хотя бы одну заглавную букву"
+	}
+	if !hasDigit {
+		return false, "Пароль должен содержать хотя бы одну цифру"
+	}
+
+	return true, ""
 }
 
 func generateToken(userID int, role string) (string, error) {
 	secret := os.Getenv("JWT_SECRET")
-	log.Printf("JWT_SECRET загружен: %t, длина: %d", secret != "", len(secret))
-	hash := sha256.Sum256([]byte(os.Getenv("JWT_SECRET")))
-	log.Printf("JWT_SECRET fingerprint: %x", hash[:])
 	if secret == "" {
 		return "", errors.New("JWT_SECRET не задан")
 	}
@@ -149,16 +169,16 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		return
 	}
 
-	if !validateNickname(request.Nick) {
+	if ok, msg := validateNickname(request.Nick); !ok {
 		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "Некорректный никнейм. Допустимо от 3 до 30 букв, цифр и символов _",
+			"error": msg,
 		})
 		return
 	}
 
-	if !validatePassword(request.Password) {
+	if ok, msg := validatePassword(request.Password); !ok {
 		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "Пароль должен содержать минимум 8 символов",
+			"error": msg,
 		})
 		return
 	}
@@ -248,8 +268,6 @@ func (h *AuthHandler) Login(c *gin.Context) {
 
 	var user UserResponse
 	var hashedPassword string
-	var avatarURL *string
-	var banned bool
 
 	err := h.DB.QueryRow(
 		c.Request.Context(),
@@ -264,8 +282,8 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		&user.Email,
 		&hashedPassword,
 		&user.Role,
-		&avatarURL,
-		&banned,
+		&user.AvatarURL,
+		&user.Banned,
 		&user.CreatedAt,
 	)
 
@@ -301,11 +319,69 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		return
 	}
 
-	user.AvatarURL = avatarURL
-	user.Banned = &banned
-
 	c.JSON(http.StatusOK, gin.H{
 		"token": token,
-		"user":  user,
+		"user": gin.H{
+			"id":         user.ID,
+			"nick":       user.Nick,
+			"email":      user.Email,
+			"role":       user.Role,
+			"avatar_url": user.AvatarURL,
+			"banned":     user.Banned,
+			"created_at": user.CreatedAt,
+		},
 	})
+}
+
+func (h *AuthHandler) GetMe(c *gin.Context) {
+	userIDVal, exists := c.Get("user_id")
+	if !exists {
+		c.JSON(http.StatusUnauthorized, gin.H{
+			"error": "Токен не предоставлен",
+		})
+		return
+	}
+
+	userID, ok := userIDVal.(int)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{
+			"error": "Токен недействителен или истёк",
+		})
+		return
+	}
+
+	var user UserResponse
+
+	err := h.DB.QueryRow(
+		c.Request.Context(),
+		`SELECT id, nick, email, role, avatar_url, created_at, banned, banned_at
+		 FROM users
+		 WHERE id = $1`,
+		userID,
+	).Scan(
+		&user.ID,
+		&user.Nick,
+		&user.Email,
+		&user.Role,
+		&user.AvatarURL,
+		&user.CreatedAt,
+		&user.Banned,
+		&user.BannedAt,
+	)
+
+	if errors.Is(err, pgx.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{
+			"error": "Пользователь не найден",
+		})
+		return
+	}
+
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"error": "Ошибка сервера",
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, user)
 }

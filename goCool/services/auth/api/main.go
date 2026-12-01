@@ -1,12 +1,12 @@
 package main
 
 import (
+	"auth/handlers"
+	"auth/middleware"
 	"context"
 	"log"
 	"os"
 	"time"
-
-	"auth/handlers"
 
 	"github.com/gin-gonic/gin"
 	"github.com/joho/godotenv"
@@ -16,6 +16,7 @@ func main() {
 	if err := godotenv.Load("../.env"); err != nil {
 		log.Println("Файл .env не найден, используются переменные окружения")
 	}
+
 	db, err := ConnectDB()
 	if err != nil {
 		panic(err)
@@ -38,6 +39,7 @@ func main() {
 	{
 		auth.POST("/register", authHandler.Register)
 		auth.POST("/login", authHandler.Login)
+		auth.GET("/me", middleware.AuthMiddleware(), authHandler.GetMe)
 	}
 
 	port := os.Getenv("PORT")

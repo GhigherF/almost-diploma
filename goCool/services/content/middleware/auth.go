@@ -54,11 +54,9 @@ func parseToken(tokenString string) (*Claims, error) {
 }
 
 func extractToken(context *gin.Context) string {
-	log.Printf("METHOD: %s", context.Request.Method)
-	log.Printf("AUTH HEADER LENGTH: %d", len(context.GetHeader("Authorization")))
 	authHeader := context.GetHeader("Authorization")
 	if !strings.HasPrefix(authHeader, "Bearer ") {
-		return " "
+		return ""
 	}
 	return strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
 }
@@ -69,7 +67,7 @@ func AuthMiddleware() gin.HandlerFunc {
 
 		if tokenString == "" {
 			context.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-				"error": "Токен не предоставдлен",
+				"error": "Токен не предоставлен",
 			})
 			return
 		}
